@@ -1,0 +1,55 @@
+# mcliflare — single-command deploy for any Docker host.
+#
+# What it does:
+#   1. Builds the per-session claude container image
+#   2. Starts the orchestrator (Node.js) with docker.sock mounted so it can
+#      spawn per-visitor containers
+#   3. Exposes port 8130 (configurable via MCLIFLARE_PORT)
+#
+# One-command up:
+#   docker compose up -d --build
+#
+# To deploy behind mcli.mobilecli.com, put nginx / caddy / cloudflared /
+# tailscale funnel in front of this. See docs/DEPLOY_*.md per target.
+
+services:
+  claude-image:
+    # Build-only service — creates the per-session image the orchestrator
+    # will docker run. Runs once, exits with code 0.
+    image: mcliflare/claude:2.1.112
+    build:
+      context: ./container
+    command: ["--version"]
+    restart: "no"
+
+  mcliflare:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM node:24-alpine
+        RUN apk add --no-cache docker-cli
+        WORKDIR /app
+        COPY package.json ./
+        RUN npm install --omit=dev
+        COPY server/ ./server/
+        COPY web/ ./web/
+        EXPOSE 8130
+        CMD ["node", "server/index.js"]
+    depends_on:
+      claude-image:
+        condition: service_completed_successfully
+    ports:
+      - "${MCLIFLARE_PORT:-8130}:8130"
+    environment:
+      MCLIFLARE_PORT: 8130
+      MCLIFLARE_HOST: 0.0.0.0
+      MCLIFLARE_IMAGE: mcliflare/claude:2.1.112
+      MCLIFLARE_ORIGIN: ${MCLIFLARE_ORIGIN:-*}
+      MCLIFLARE_MAX_SESSIONS: ${MCLIFLARE_MAX_SESSIONS:-20}
+      MCLIFLARE_IDLE_MS: ${MCLIFLARE_IDLE_MS:-1800000}
+    volumes:
+      # Give the orchestrator access to the host Docker daemon so it can
+      # spawn per-visitor containers. This is the standard "docker outside
+      # of docker" pattern.
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped

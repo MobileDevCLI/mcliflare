@@ -1,0 +1,23 @@
+{
+  "name": "mcliflare",
+  "version": "0.0.1",
+  "description": "Your own sandbox platform. Real Claude Code CLI in a browser tab. Your subscription. Your infrastructure. Zero recurring cost.",
+  "private": true,
+  "type": "commonjs",
+  "bin": {
+    "mcliflare": "server/index.js"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node tests/unit-orchestrator.cjs",
+    "build-image": "docker build -t mcliflare/claude:2.1.112 container/",
+    "up": "docker compose up -d --build",
+    "down": "docker compose down"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

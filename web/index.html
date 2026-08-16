@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>mcliflare — real Claude Code in your browser</title>
+<link rel="stylesheet" href="/assets/xterm.css">
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100dvh; width: 100%;
+    background: #0d1117; color: #d4d4d4;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    -webkit-text-size-adjust: 100%;
+    overflow: hidden; position: fixed;
+  }
+  /* Root layout — the lhymes/claude-web-terminal scaffold that avoids the
+     "black rectangle over 0-height xterm" bug. Flex column + min-height:0
+     lets #term shrink correctly when the mobile keyboard opens. */
+  #bar {
+    height: 36px; flex-shrink: 0;
+    display: flex; align-items: center; gap: 8px;
+    padding: 0 10px; background: rgba(13,17,23,0.98);
+    border-bottom: 1px solid #30363d; font-size: 12px;
+    padding-top: env(safe-area-inset-top, 0);
+    padding-left: max(10px, env(safe-area-inset-left, 0));
+    padding-right: max(10px, env(safe-area-inset-right, 0));
+    height: calc(36px + env(safe-area-inset-top, 0));
+    box-sizing: border-box;
+  }
+  #bar .title { color: #58a6ff; font-weight: 600; }
+  #bar .status { flex: 1; color: #7d8590; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #bar .status.ok { color: #3fb950; }
+  #bar .status.err { color: #f85149; }
+  #bar button {
+    background: #21262d; color: #d4d4d4; border: 1px solid #30363d;
+    border-radius: 4px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    font-family: inherit;
+  }
+  #bar button:active { background: #30363d; }
+
+  #container {
+    display: flex; flex-direction: column;
+    height: 100dvh; width: 100%; overflow: hidden;
+  }
+  #term {
+    flex: 1; min-height: 0; width: 100%; overflow: hidden;
+    padding: 4px; box-sizing: border-box;
+    padding-left: max(4px, env(safe-area-inset-left, 0));
+    padding-right: max(4px, env(safe-area-inset-right, 0));
+    padding-bottom: env(safe-area-inset-bottom, 0);
+    background: #0d1117; position: relative;
+  }
+
+  /* Mobile IME fix (xterm.js #5108). Wetty pattern:
+     - Full-viewport transparent overlay on the helper textarea (opacity:0)
+     - .xterm-screen made contenteditable so Android GBoard attaches
+     - font-size:16px blocks iOS auto-zoom on focus */
+  #term .xterm-helper-textarea {
+    position: absolute !important;
+    top: 0 !important; left: 0 !important;
+    width: 100% !important; height: 100% !important;
+    opacity: 0 !important; z-index: 5 !important;
+    pointer-events: auto !important;
+    caret-color: transparent;
+    -webkit-user-select: text; user-select: text;
+    font-size: 16px !important;
+    border: 0; padding: 0; margin: 0; background: transparent; resize: none;
+  }
+  #term .xterm-viewport { background: #0d1117 !important; overflow-y: auto !important; }
+  #term .xterm-rows { color: #d4d4d4 !important; }
+
+  /* Splash / token-entry screen */
+  #splash {
+    position: fixed; inset: 0; z-index: 100;
+    display: flex; align-items: center; justify-content: center; flex-direction: column;
+    padding: 20px; background: rgba(13,17,23,0.98);
+    box-sizing: border-box; gap: 14px; text-align: center;
+  }
+  #splash h1 { margin: 0; font-size: 20px; color: #58a6ff; }
+  #splash p { margin: 0; color: #7d8590; font-size: 13px; max-width: 480px; line-height: 1.5; }
+  #splash input {
+    width: 100%; max-width: 480px;
+    background: #0d1117; color: #d4d4d4; border: 1px solid #30363d;
+    border-radius: 6px; padding: 12px 14px;
+    font-size: 16px;  /* iOS anti-zoom */
+    font-family: ui-monospace, Menlo, monospace;
+    box-sizing: border-box;
+  }
+  #splash input:focus { outline: none; border-color: #58a6ff; }
+  #splash button {
+    background: #238636; color: white; border: 0; border-radius: 6px;
+    padding: 12px 24px; font-size: 15px; cursor: pointer;
+    font-family: inherit; font-weight: 500;
+  }
+  #splash button:active { opacity: 0.85; }
+  #splash button.alt { background: #21262d; color: #d4d4d4; border: 1px solid #30363d; }
+  #splash .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  #splash details { max-width: 480px; text-align: left; font-size: 12px; color: #7d8590; }
+  #splash details summary { cursor: pointer; color: #58a6ff; }
+  #splash details pre {
+    background: #0d1117; border: 1px solid #30363d; border-radius: 4px;
+    padding: 10px; overflow-x: auto; font-size: 11px; color: #d4d4d4;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <div id="bar">
+    <span class="title">mcliflare</span>
+    <span class="status" id="status">idle</span>
+    <button id="btnKbd" title="Focus keyboard" style="display:none">⌨</button>
+    <button id="btnRespawn" title="Restart session" style="display:none">↻</button>
+    <button id="btnLogout" title="Forget token" style="display:none">⎋</button>
+  </div>
+  <div id="term"></div>
+</div>
+
+<div id="splash">
+  <h1>Real Claude Code CLI</h1>
+  <p>Runs in an isolated container on this server. Uses <b>your</b> Claude Pro subscription. Your token stays in your browser and inside your session container — never persisted here.</p>
+  <input id="tokenInput" type="password" placeholder="sk-ant-oat01-..." autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+  <div class="row">
+    <button id="btnStart">Start session</button>
+    <button class="alt" id="btnRemember" title="Save token to this browser only">Remember on this device</button>
+  </div>
+  <details>
+    <summary>How do I get a token?</summary>
+    <p>On any machine that has <code>claude</code> installed (your phone via MobileCLI, or a laptop):</p>
+    <pre>claude setup-token</pre>
+    <p>Copy the <code>sk-ant-oat01-...</code> string it prints. Paste it above. It's a subscription OAuth token — no API keys involved, no per-token billing. Good for ~1 year.</p>
+  </details>
+  <p id="splashErr" style="color:#f85149; display:none;"></p>
+</div>
+
+<script src="/assets/xterm.js"></script>
+<script src="/assets/xterm-addon-fit.js"></script>
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const statusEl = $('status');
+  const setStatus = (msg, cls = '') => {
+    statusEl.textContent = msg;
+    statusEl.className = 'status ' + cls;
+  };
+
+  const TOKEN_STORAGE_KEY = 'mcliflare.token';
+
+  // ── xterm boot ───────────────────────────────────────────────────
+  const term = new Terminal({
+    cursorBlink: true, convertEol: false, scrollback: 5000,
+    fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace',
+    fontSize: 13,
+    theme: { background: '#0d1117', foreground: '#d4d4d4', cursor: '#58a6ff',
+             selectionBackground: '#30363d' },
+    allowProposedApi: false,
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+
+  // Mobile IME (Wetty pattern + xterm.js #5108 fix).
+  function attachMobileInput(term, container) {
+    const ta = container.querySelector('.xterm-helper-textarea');
+    const screen = container.querySelector('.xterm-screen');
+    if (!ta) return;
+    if (screen) {
+      screen.setAttribute('contenteditable', 'true');
+      ['spellcheck','autocorrect','autocomplete','autocapitalize']
+        .forEach(a => screen.setAttribute(a, 'false'));
+    }
+    let composing = false;
+    const emit = (data) => {
+      try { term._core.coreService.triggerDataEvent(data, true); }
+      catch { try { term.paste(data); } catch {} }
+    };
+    ta.addEventListener('compositionstart', () => { composing = true; });
+    ta.addEventListener('compositionend', (e) => {
+      composing = false; if (e.data) emit(e.data);
+    });
+    ta.addEventListener('beforeinput', (e) => {
+      if (composing) return;
+      const t = e.inputType;
+      if (t === 'insertText' && e.data) { emit(e.data); e.preventDefault(); }
+      else if (t === 'deleteContentBackward') { emit('\x7f'); e.preventDefault(); }
+      else if (t === 'deleteContentForward') { emit('\x1b[3~'); e.preventDefault(); }
+      else if (t === 'insertLineBreak' || t === 'insertParagraph') { emit('\r'); e.preventDefault(); }
+    });
+    container.addEventListener('touchend', () => { try { ta.focus(); } catch {} }, { passive: true });
+    container.addEventListener('click',    () => { try { ta.focus(); } catch {} });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') { try { ta.focus(); } catch {} }
+    });
+  }
+
+  // Dual refit pattern — iOS animates keyboard for ~250ms; a single fit
+  // lands mid-animation and leaves a black band.
+  const doFit = () => { try { fit.fit(); } catch {} };
+  const applyViewport = () => {
+    const vv = window.visualViewport;
+    if (vv && vv.offsetTop > 0) { try { window.scrollTo(0, 0); } catch {} }
+    void document.body.offsetHeight;
+    doFit();
+  };
+  const onResize = () => { applyViewport(); setTimeout(applyViewport, 300); };
+  window.addEventListener('resize', onResize);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', onResize);
+    window.visualViewport.addEventListener('scroll', onResize);
+  }
+
+  // ── WebSocket + session state ────────────────────────────────────
+  let ws = null;
+  let sessionId = null;
+  let spawned = false;
+  let queue = [];
+  let keepaliveTimer = null;
+
+  const b64encode = (u8) => {
+    let s = ''; for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return btoa(s);
+  };
+  const b64decode = (str) => {
+    const bin = atob(str);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  };
+
+  const send = (obj) => {
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify(obj)); return true; } catch { return false; }
+    }
+    return false;
+  };
+
+  const wireTerm = () => {
+    term.onData((data) => {
+      const bytes = new TextEncoder().encode(data);
+      const payload = { type: 'pty_write', id: sessionId, data: b64encode(bytes) };
+      if (!send(payload)) queue.push(payload);
+    });
+    term.onResize(({ cols, rows }) => {
+      send({ type: 'pty_resize', id: sessionId, cols, rows });
+    });
+  };
+
+  // Coalesce pty_data writes per rAF — prevents mobile Chrome thrash.
+  let writeBuf = [];
+  let flushScheduled = false;
+  const flushWrites = () => {
+    flushScheduled = false;
+    if (!writeBuf.length) return;
+    let total = 0; for (const b of writeBuf) total += b.length;
+    const merged = new Uint8Array(total);
+    let off = 0; for (const b of writeBuf) { merged.set(b, off); off += b.length; }
+    writeBuf = [];
+    try { term.write(merged); } catch {}
+  };
+
+  const onMsg = (ev) => {
+    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    switch (msg.type) {
+      case 'pty_spawned':
+        spawned = true;
+        setStatus(`PID ${msg.pid}`, 'ok');
+        for (const q of queue) send(q); queue = [];
+        try { term.focus(); const ta = $('term').querySelector('.xterm-helper-textarea'); ta && ta.focus(); } catch {}
+        break;
+      case 'pty_data':
+        if (msg.id && msg.id !== sessionId) return;
+        writeBuf.push(b64decode(msg.data));
+        if (!flushScheduled) { flushScheduled = true; requestAnimationFrame(flushWrites); }
+        break;
+      case 'pty_exit':
+        setStatus(`exit ${msg.code ?? '?'}`, msg.code === 0 ? '' : 'err');
+        spawned = false;
+        term.write('\r\n\x1b[2m[session ended — tap ↻ to restart]\x1b[0m\r\n');
+        break;
+      case 'error':
+        setStatus('error', 'err');
+        term.write(`\r\n\x1b[31m[error] ${msg.error}\x1b[0m\r\n`);
+        break;
+    }
+  };
+
+  async function startSession(token) {
+    setStatus('spawning container…');
+    let res;
+    try {
+      res = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+    } catch (e) {
+      throw new Error('network: ' + e.message);
+    }
+    if (!res.ok) {
+      let err;
+      try { err = (await res.json()).error; } catch { err = res.status + ' ' + res.statusText; }
+      throw new Error(err);
+    }
+    const { sessionId: sid, wsUrl } = await res.json();
+    sessionId = sid;
+
+    setStatus('connecting terminal…');
+    // Mount xterm now — after container spawn but before WS connect so
+    // .xterm-screen exists before we wire mobile input handlers.
+    $('splash').style.display = 'none';
+    $('btnKbd').style.display = '';
+    $('btnRespawn').style.display = '';
+    $('btnLogout').style.display = '';
+
+    term.open($('term'));
+    attachMobileInput(term, $('term'));
+    doFit(); setTimeout(doFit, 100); setTimeout(doFit, 500);
+    wireTerm();
+
+    const wsScheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${wsScheme}//${location.host}${wsUrl}`);
+    ws.onopen = () => setStatus('connected', 'ok');
+    ws.onerror = () => setStatus('ws error', 'err');
+    ws.onclose = () => {
+      setStatus('disconnected', 'err'); spawned = false;
+      if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
+    };
+    ws.onmessage = onMsg;
+    keepaliveTimer = setInterval(() => send({ type: 'ping', ts: Date.now() }), 25000);
+  }
+
+  // ── Splash / token entry ─────────────────────────────────────────
+  const savedToken = (() => {
+    try { return localStorage.getItem(TOKEN_STORAGE_KEY) || ''; } catch { return ''; }
+  })();
+  if (savedToken) $('tokenInput').value = savedToken;
+
+  $('btnStart').addEventListener('click', async () => {
+    const token = $('tokenInput').value.trim();
+    if (!token) { $('splashErr').textContent = 'paste a token first'; $('splashErr').style.display = ''; return; }
+    if (!/^sk-ant-o(at|rt)/.test(token)) {
+      $('splashErr').textContent = 'that does not look like a subscription OAuth token (should start with sk-ant-oat01-)';
+      $('splashErr').style.display = ''; return;
+    }
+    $('splashErr').style.display = 'none';
+    $('btnStart').disabled = true;
+    try {
+      await startSession(token);
+    } catch (e) {
+      $('btnStart').disabled = false;
+      $('splashErr').textContent = e.message;
+      $('splashErr').style.display = '';
+    }
+  });
+  $('btnRemember').addEventListener('click', () => {
+    const t = $('tokenInput').value.trim();
+    if (t) { try { localStorage.setItem(TOKEN_STORAGE_KEY, t); $('splashErr').style.display = 'none'; $('splashErr').textContent = ''; } catch {} }
+    $('splashErr').textContent = 'saved to this browser only.';
+    $('splashErr').style.color = '#3fb950';
+    $('splashErr').style.display = '';
+  });
+  $('btnKbd').addEventListener('click', () => {
+    try { $('term').querySelector('.xterm-helper-textarea').focus(); } catch {}
+  });
+  $('btnRespawn').addEventListener('click', async () => {
+    if (!confirm('Kill current session and start a new container?')) return;
+    try { if (ws) ws.close(); } catch {}
+    setTimeout(() => location.reload(), 200);
+  });
+  $('btnLogout').addEventListener('click', () => {
+    if (!confirm('Forget stored token and reload?')) return;
+    try { localStorage.removeItem(TOKEN_STORAGE_KEY); } catch {}
+    try { if (ws) ws.close(); } catch {}
+    setTimeout(() => location.reload(), 200);
+  });
+})();
+</script>
+</body>
+</html>
